@@ -1,16 +1,18 @@
 package com.eliyasqashqaei.persianmusicplayer
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.ContentUris
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.PopupMenu
@@ -22,16 +24,24 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
-import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 import java.util.Locale
 
 private data class Track(
-    val id: Long, val title: String, val artist: String, val album: String,
-    val duration: Long, val uri: Uri, val folder: String
+    val id: Long,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val duration: Long,
+    val uri: Uri,
+    val folder: String
 )
 
 class MainActivity : AppCompatActivity() {
-    private lateinit var player: ExoPlayer
     private lateinit var list: LinearLayout
     private lateinit var miniTitle: TextView
     private lateinit var playPause: TextView
@@ -39,28 +49,89 @@ class MainActivity : AppCompatActivity() {
     private lateinit var clock: TextView
     private lateinit var search: EditText
     private val songs = mutableListOf<Track>()
-    private var activeIndex = -1
+    private var controller: MediaController? = null
+    private var controllerFuture: ListenableFuture<MediaController>? = null
     private var section = "آهنگ‌ها"
+    private val handler = Handler(Looper.getMainLooper())
     private val bg = Color.rgb(16, 16, 20)
     private val panel = Color.rgb(27, 27, 35)
     private val accent = Color.rgb(139, 92, 246)
     private val muted = Color.rgb(165, 165, 179)
 
+    private val progressTask = object : Runnable {
+        override fun run() {
+            val p = controller
+            if (p != null && p.mediaItemCount > 0) {
+                val duration = p.duration.takeIf { it > 0 } ?: 0L
+                val position = p.currentPosition.coerceAtLeast(0)
+                if (!seek.isPressed && duration > 0) seek.progress = ((position * 1000) / duration).toInt().coerceIn(0, 1000)
+                if (!seek.isPressed) clock.text = time(position) + " / " + time(duration)
+            }
+            handler.postDelayed(this, 500)
+        }
+    }
+
+    private val playerListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            playPause.text = if (isPlaying) "مکث" else "پخش"
+        }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val p = controller ?: return
+            val index = p.currentMediaItemIndex
+            if (index in songs.indices) {
+                val track = songs[index]
+                miniTitle.text = track.title + " — " + track.artist
+                clock.text = "00:00 / " + time(track.duration)
+                render()
+            }
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_ENDED) playPause.text = "پخش"
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        player = ExoPlayer.Builder(this).build()
         makeUi()
-        if (hasPermission()) scanAudio() else askPermission()
+        connectPlaybackService()
+        if (hasAudioPermission()) scanAudio() else askAudioPermission()
     }
 
-    private fun hasPermission(): Boolean {
-        val p = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
-        return ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
+    private fun connectPlaybackService() {
+        val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
+        controllerFuture = MediaController.Builder(this, token).buildAsync()
+        controllerFuture?.addListener({
+            try {
+                controller = controllerFuture?.get()
+                controller?.addListener(playerListener)
+                syncPlayerUi()
+            } catch (_: Exception) {
+                Toast.makeText(this, "اتصال به سرویس پخش انجام نشد.", Toast.LENGTH_LONG).show()
+            }
+        }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun askPermission() {
-        val p = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
-        ActivityCompat.requestPermissions(this, arrayOf(p), 7)
+    private fun syncPlayerUi() {
+        val p = controller ?: return
+        val index = p.currentMediaItemIndex
+        if (index in songs.indices) {
+            miniTitle.text = songs[index].title + " — " + songs[index].artist
+        }
+        playPause.text = if (p.isPlaying) "مکث" else "پخش"
+    }
+
+    private fun hasAudioPermission(): Boolean {
+        val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO
+        else Manifest.permission.READ_EXTERNAL_STORAGE
+        return ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun askAudioPermission() {
+        val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO
+        else Manifest.permission.READ_EXTERNAL_STORAGE
+        ActivityCompat.requestPermissions(this, arrayOf(permission), 7)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
@@ -75,14 +146,10 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(18), dp(18), dp(18), dp(10))
             setBackgroundColor(bg)
         }
-        val heading = TextView(this).apply {
-            text = "موسیقی من"
-            textSize = 25f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.RIGHT
+        root.addView(label("موسیقی من", 25f, Color.WHITE).apply {
             setTypeface(null, android.graphics.Typeface.BOLD)
-        }
-        root.addView(heading, full())
+        }, full())
+
         search = EditText(this).apply {
             hint = "جست‌وجوی آهنگ یا خواننده"
             setSingleLine(true)
@@ -99,18 +166,14 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(search, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(12) })
 
-        val navScroll = HorizontalScrollViewCompat(this)
+        val navScroll = android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         listOf("اخیراً پخش‌شده", "آهنگ‌ها", "خواننده‌ها", "آلبوم‌ها", "پلی‌لیست‌ها", "پوشه‌ها").forEach { name ->
-            val tab = TextView(this).apply {
-                text = name
-                textSize = 12f
-                setTextColor(Color.WHITE)
+            nav.addView(label(name, 12f, Color.WHITE).apply {
                 setPadding(dp(12), dp(11), dp(12), dp(11))
                 setBackgroundColor(if (name == section) accent else panel)
                 setOnClickListener { section = name; render() }
-            }
-            nav.addView(tab, LinearLayout.LayoutParams(-2, dp(42)).apply { marginEnd = dp(7) })
+            }, LinearLayout.LayoutParams(-2, dp(42)).apply { marginEnd = dp(7) })
         }
         navScroll.addView(nav)
         root.addView(navScroll, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(10) })
@@ -125,27 +188,33 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(8), dp(12), dp(8))
             setBackgroundColor(panel)
         }
-        miniTitle = label("هنوز آهنگی پخش نشده", 13f, Color.WHITE)
-        miniTitle.gravity = Gravity.CENTER
+        miniTitle = label("هنوز آهنگی پخش نشده", 13f, Color.WHITE).apply {
+            gravity = Gravity.CENTER
+            setOnClickListener { openNowPlaying() }
+        }
         playerPanel.addView(miniTitle, full())
         seek = SeekBar(this).apply {
             max = 1000
             progressTintList = android.content.res.ColorStateList.valueOf(accent)
             thumbTintList = android.content.res.ColorStateList.valueOf(accent)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(b: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (fromUser && player.duration > 0) clock.text = time(player.duration * p / 1000) + " / " + time(player.duration)
+                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    val duration = controller?.duration ?: 0L
+                    if (fromUser && duration > 0) clock.text = time(duration * progress / 1000) + " / " + time(duration)
                 }
-                override fun onStartTrackingTouch(b: SeekBar?) {}
-                override fun onStopTrackingTouch(b: SeekBar?) { if (player.duration > 0) player.seekTo(player.duration * (b?.progress ?: 0) / 1000) }
+                override fun onStartTrackingTouch(bar: SeekBar?) {}
+                override fun onStopTrackingTouch(bar: SeekBar?) {
+                    val p = controller ?: return
+                    if (p.duration > 0) p.seekTo(p.duration * (bar?.progress ?: 0) / 1000)
+                }
             })
         }
         playerPanel.addView(seek, full())
         val buttons = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        buttons.addView(action("قبلی") { skip(-1) }, weighted())
-        playPause = action("پخش") { toggle() }
+        buttons.addView(action("قبلی") { controller?.seekToPreviousMediaItem() }, weighted())
+        playPause = action("پخش") { togglePlayback() }
         buttons.addView(playPause, weighted())
-        buttons.addView(action("بعدی") { skip(1) }, weighted())
+        buttons.addView(action("بعدی") { controller?.seekToNextMediaItem() }, weighted())
         playerPanel.addView(buttons, full())
         clock = label("00:00 / 00:00", 11f, muted).apply { gravity = Gravity.CENTER }
         playerPanel.addView(clock, full())
@@ -156,128 +225,207 @@ class MainActivity : AppCompatActivity() {
     private fun scanAudio() {
         songs.clear()
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-        val columns = arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST, MediaStore.Audio.Media.ALBUM, MediaStore.Audio.Media.DURATION, MediaStore.Audio.Media.DATA)
-        contentResolver.query(collection, columns, MediaStore.Audio.Media.IS_MUSIC + " != 0", null, MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC")?.use { c ->
-            val id = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-            val title = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
-            val artist = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
-            val album = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
-            val duration = c.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-            val data = c.getColumnIndex(MediaStore.Audio.Media.DATA)
-            while (c.moveToNext()) {
-                val path = if (data >= 0) c.getString(data).orEmpty() else ""
-                if (excluded(path)) continue
-                val songId = c.getLong(id)
-                songs.add(Track(songId, c.getString(title) ?: "بدون نام", c.getString(artist) ?: "خواننده نامشخص",
-                    c.getString(album) ?: "", c.getLong(duration), ContentUris.withAppendedId(collection, songId),
-                    path.substringBeforeLast("/", "موسیقی")))
+        val columns = arrayOf(
+            MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST, MediaStore.Audio.Media.ALBUM,
+            MediaStore.Audio.Media.DURATION, MediaStore.Audio.Media.DATA
+        )
+        contentResolver.query(
+            collection, columns, MediaStore.Audio.Media.IS_MUSIC + " != 0",
+            null, MediaStore.Audio.Media.TITLE + " COLLATE NOCASE ASC"
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+            val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+            val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+            val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+            val durationCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+            val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+            while (cursor.moveToNext()) {
+                val path = if (dataCol >= 0) cursor.getString(dataCol).orEmpty() else ""
+                if (isExcludedPath(path)) continue
+                val id = cursor.getLong(idCol)
+                songs.add(Track(
+                    id,
+                    cursor.getString(titleCol)?.takeIf { it.isNotBlank() } ?: "بدون نام",
+                    cursor.getString(artistCol)?.takeIf { it.isNotBlank() } ?: "خواننده نامشخص",
+                    cursor.getString(albumCol).orEmpty(),
+                    cursor.getLong(durationCol),
+                    ContentUris.withAppendedId(collection, id),
+                    path.substringBeforeLast("/", "موسیقی")
+                ))
             }
         }
         render()
     }
 
-    private fun excluded(path: String): Boolean {
-        val p = path.lowercase(Locale.ROOT).replace('\\', '/')
-        return listOf("/android/", "/telegram/", "/whatsapp/", "/messenger/", "/instagram/", "/snapchat/").any { p.contains(it) }
+    private fun isExcludedPath(path: String): Boolean {
+        val normalized = path.lowercase(Locale.ROOT).replace('\\', '/')
+        return listOf("/android/", "/telegram/", "/whatsapp/", "/messenger/", "/instagram/", "/snapchat/")
+            .any { normalized.contains(it) }
     }
 
     private fun render() {
         if (!::list.isInitialized) return
         list.removeAllViews()
-        val q = if (::search.isInitialized) search.text.toString().trim() else ""
-        val matches = songs.filter { it.title.contains(q, true) || it.artist.contains(q, true) || it.album.contains(q, true) }
+        val query = search.text.toString().trim()
+        val matches = songs.filter {
+            it.title.contains(query, true) || it.artist.contains(query, true) || it.album.contains(query, true)
+        }
         val display = when (section) {
             "خواننده‌ها" -> matches.distinctBy { it.artist }.map { it.copy(title = it.artist, artist = "خواننده") }
             "آلبوم‌ها" -> matches.filter { it.album.isNotBlank() }.distinctBy { it.album }.map { it.copy(title = it.album) }
             "پوشه‌ها" -> matches.distinctBy { it.folder }.map { it.copy(title = it.folder.substringAfterLast('/'), artist = "پوشه موسیقی") }
-            "اخیراً پخش‌شده" -> matches.filter { it.id == player.currentMediaItem?.mediaId?.toLongOrNull() }
+            "اخیراً پخش‌شده" -> {
+                val currentId = controller?.currentMediaItem?.mediaId?.toLongOrNull()
+                matches.filter { it.id == currentId }
+            }
             else -> matches
         }
-        if (songs.isEmpty()) { message("هنوز موسیقی‌ای در حافظه گوشی پیدا نشده است."); return }
-        if (display.isEmpty()) { message("موردی برای نمایش وجود ندارد."); return }
-        display.forEach { song ->
+        if (songs.isEmpty()) { showMessage("هنوز موسیقی‌ای در حافظه گوشی پیدا نشده است."); return }
+        if (display.isEmpty()) { showMessage("موردی برای نمایش وجود ندارد."); return }
+        display.forEach { track ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(13), dp(12), dp(13), dp(12))
                 setBackgroundColor(panel)
                 setOnClickListener {
-                    val index = songs.indexOfFirst { it.id == song.id }
-                    if (index >= 0) play(index)
+                    val index = songs.indexOfFirst { it.id == track.id }
+                    if (index >= 0) playQueue(index)
                 }
-                setOnLongClickListener { showMenu(it); true }
+                setOnLongClickListener { showTrackMenu(it); true }
             }
-            row.addView(label(song.title, 15f, Color.WHITE), full())
-            row.addView(label(song.artist + "  •  " + time(song.duration), 12f, muted), full())
+            row.addView(label(track.title, 15f, Color.WHITE), full())
+            row.addView(label(track.artist + "  •  " + time(track.duration), 12f, muted), full())
             list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(7) })
         }
     }
 
-    private fun showMenu(anchor: View) {
+    private fun playQueue(index: Int) {
+        val p = controller
+        if (p == null) {
+            Toast.makeText(this, "سرویس پخش هنوز آماده نیست؛ دوباره امتحان کن.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val items = songs.map { track ->
+            MediaItem.Builder()
+                .setMediaId(track.id.toString())
+                .setUri(track.uri)
+                .setMediaMetadata(MediaMetadata.Builder()
+                    .setTitle(track.title)
+                    .setArtist(track.artist)
+                    .setAlbumTitle(track.album)
+                    .build())
+                .build()
+        }
+        p.setMediaItems(items, index, 0L)
+        p.prepare()
+        p.play()
+        syncPlayerUi()
+    }
+
+    private fun togglePlayback() {
+        val p = controller ?: return
+        if (p.mediaItemCount == 0) {
+            if (songs.isNotEmpty()) playQueue(0)
+        } else if (p.isPlaying) p.pause() else p.play()
+    }
+
+    private fun showTrackMenu(anchor: View) {
         PopupMenu(this, anchor).apply {
             menu.add("افزودن به پلی‌لیست")
             setOnMenuItemClickListener {
-                Toast.makeText(this@MainActivity, "قابلیت پلی‌لیست در مرحله بعد اضافه می‌شود.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "ساخت و مدیریت پلی‌لیست در مرحله بعد اضافه می‌شود.", Toast.LENGTH_SHORT).show()
                 true
             }
             show()
         }
     }
 
-    private fun play(index: Int) {
-        if (index !in songs.indices) return
-        activeIndex = index
-        val song = songs[index]
-        player.setMediaItem(MediaItem.Builder().setUri(song.uri).setMediaId(song.id.toString()).build())
-        player.prepare()
-        player.play()
-        miniTitle.text = song.title + " — " + song.artist
-        playPause.text = "مکث"
-        clock.text = "00:00 / " + time(song.duration)
-        render()
+    private fun openNowPlaying() {
+        val p = controller ?: return
+        if (p.currentMediaItem == null) return
+        val track = songs.getOrNull(p.currentMediaItemIndex) ?: return
+        val dialog = android.app.Dialog(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(30), dp(24), dp(24))
+            setBackgroundColor(bg)
+        }
+        val artwork = TextView(this).apply {
+            text = "♫"
+            textSize = 84f
+            gravity = Gravity.CENTER
+            setTextColor(accent)
+            setBackgroundColor(panel)
+        }
+        box.addView(artwork, LinearLayout.LayoutParams(-1, dp(250)))
+        box.addView(label(track.title, 21f, Color.WHITE).apply { gravity = Gravity.CENTER; setPadding(0, dp(22), 0, dp(5)) }, full())
+        box.addView(label(track.artist, 14f, muted).apply { gravity = Gravity.CENTER }, full())
+        box.addView(label("متن ترانه موجود نیست", 14f, muted).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(28), 0, dp(24))
+        }, full())
+        val controls = LinearLayout(this).apply { gravity = Gravity.CENTER }
+        controls.addView(action("قبلی") { p.seekToPreviousMediaItem() }, weighted())
+        controls.addView(action(if (p.isPlaying) "مکث" else "پخش") {
+            if (p.isPlaying) p.pause() else p.play()
+            dialog.dismiss()
+        }, weighted())
+        controls.addView(action("بعدی") { p.seekToNextMediaItem() }, weighted())
+        box.addView(controls, full())
+        dialog.setContentView(box)
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        dialog.show()
+        dialog.window?.setLayout(
+            android.view.WindowManager.LayoutParams.MATCH_PARENT,
+            android.view.WindowManager.LayoutParams.MATCH_PARENT
+        )
     }
 
-    private fun toggle() {
-        if (player.mediaItemCount == 0) { if (songs.isNotEmpty()) play(0); return }
-        if (player.isPlaying) { player.pause(); playPause.text = "پخش" }
-        else { player.play(); playPause.text = "مکث" }
-    }
-
-    private fun skip(delta: Int) {
-        if (songs.isEmpty()) return
-        val next = if (activeIndex < 0) 0 else (activeIndex + delta + songs.size) % songs.size
-        play(next)
-    }
-
-    private fun time(ms: Long): String {
-        val sec = ms.coerceAtLeast(0) / 1000
-        return String.format(Locale.ROOT, "%02d:%02d", sec / 60, sec % 60)
-    }
-
-    private fun message(value: String) {
-        list.addView(label(value, 14f, muted).apply {
+    private fun showMessage(message: String) {
+        list.addView(label(message, 14f, muted).apply {
             gravity = Gravity.CENTER
             setPadding(dp(16), dp(40), dp(16), dp(40))
         }, full())
     }
 
+    private fun time(ms: Long): String {
+        val seconds = ms.coerceAtLeast(0) / 1000
+        return String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60)
+    }
+
     private fun label(value: String, size: Float, color: Int) = TextView(this).apply {
-        text = value; textSize = size; setTextColor(color); gravity = Gravity.RIGHT
+        text = value
+        textSize = size
+        setTextColor(color)
+        gravity = Gravity.RIGHT
     }
 
     private fun action(value: String, click: () -> Unit) = label(value, 14f, Color.WHITE).apply {
-        gravity = Gravity.CENTER; setPadding(dp(12), dp(10), dp(12), dp(10)); setOnClickListener { click() }
+        gravity = Gravity.CENTER
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        setOnClickListener { click() }
     }
 
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
     private fun full() = LinearLayout.LayoutParams(-1, -2)
     private fun weighted() = LinearLayout.LayoutParams(0, -2, 1f)
 
+    override fun onStart() {
+        super.onStart()
+        handler.post(progressTask)
+    }
+
+    override fun onStop() {
+        handler.removeCallbacks(progressTask)
+        super.onStop()
+    }
+
     override fun onDestroy() {
-        player.release()
+        controller?.removeListener(playerListener)
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controller = null
         super.onDestroy()
     }
-}
-
-private class HorizontalScrollViewCompat(context: android.content.Context) : android.widget.HorizontalScrollView(context) {
-    init { isHorizontalScrollBarEnabled = false }
 }
